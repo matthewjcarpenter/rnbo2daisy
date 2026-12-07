@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# rnbo2daisy - RNBO -> Daisy Seed workflow. Run from any project root.
+#   setup             once per project: check the toolchain, fetch and link libDaisy
+#   sync <folder>     copy a Max Minimal Export into <daisy>/export
+#   info              list the export's parameters and warn on problems
+#   automap [..]      draft <daisy>/mapping.json from the export
+#   gen [--force]     generate <daisy>/RNBO.cpp from the export + mapping.json
+#   build             compile
+#   flash             build, wait for DFU mode, program
+#   test [--compile]  run the generator's self-check
+#   version           print the version
+set -euo pipefail
+
+SELF="${BASH_SOURCE[0]}"
+while [[ -L "$SELF" ]]; do
+  LINK="$(readlink "$SELF")"
+  if [[ "$LINK" = /* ]]; then SELF="$LINK"; else SELF="$(cd "$(dirname "$SELF")" && pwd)/$LINK"; fi
+done
+TOOLS="$(cd "$(dirname "$SELF")/../src" && pwd)"
+TESTS="$(cd "$(dirname "$SELF")/../tests" && pwd)"
+
+ROOT="${DAISY_ROOT:-$PWD}"
+VERSION="0.1.0"
+LIBDAISY_TAG="v9.0.0"
+LIBDAISY_PIN="08087203debc646d3710ec8caa35bac6cf20ab5e"
+LIBDAISY_URL="https://github.com/electro-smith/libDaisy.git"
+TLSF_PIN="deff9ab509341f264addbd3c8ada533678591905"
+TLSF_URL="https://github.com/mattconte/tlsf.git"
+LIBS="${DAISY_LIBS:-$HOME/.local/share/daisy-libs}/$LIBDAISY_TAG"
+
+die() { echo "rnbo2daisy: $*" >&2; exit 1; }
+
+if [[ -n "${DAISY_DIR:-}" ]]; then DIR="$DAISY_DIR"
+else DIR="$ROOT/daisy"; fi
+
+need_dir() { [[ -f "$DIR/Makefile" ]] || die "$DIR not set up. Run: rnbo2daisy setup"; }
+
+fetch() {
+  local url="$1" ref="$2" pin="$3" dest="$4"
+  if [[ -d "$dest" ]]; then
+    [[ "$(git -C "$dest" rev-parse HEAD)" == "$pin" ]] || \
+      die "$dest is not at ${pin:0:7}. Delete that folder and run setup again."
+    return
+  fi
+  mkdir -p "$(dirname "$dest")"
+  local tmp; tmp="$(mktemp -d "$(dirname "$dest")/partial-XXXXXX")"
+  echo "rnbo2daisy: downloading $(basename "$dest") ${pin:0:7}"
+  git init --quiet "$tmp"
+  git -C "$tmp" remote add origin "$url"
+  git -C "$tmp" fetch --quiet --depth 1 origin "$ref"
+  git -C "$tmp" -c advice.detachedHead=false checkout --quiet FETCH_HEAD
+  [[ "$(git -C "$tmp" rev-parse HEAD)" == "$pin" ]] || \
+    die "$url $ref is not the expected commit ${pin:0:7}. Partial download: $tmp"
+  git -C "$tmp" submodule update --init --recursive --depth 1
+  mv "$tmp" "$dest"
+}
+
+check_libs() {
+  local link="$DIR/3rdparty"
+  if [[ -e "$link" && ! -L "$link" ]]; then
+    echo "rnbo2daisy: WARN $link is the project's own copy; its version is not checked"
+    return
+  fi
+  [[ -f "$LIBS/.built" && "$(cd "$link" 2>/dev/null && pwd -P)" == "$(cd "$LIBS/3rdparty" && pwd -P)" ]] || \
+    die "this project is not set up for libDaisy $LIBDAISY_TAG. Run: rnbo2daisy setup"
+}
+
+cmd_setup() {
+  local missing=()
+  for t in arm-none-eabi-gcc make python3 rsync git; do
+    command -v "$t" >/dev/null || missing+=("$t")
+  done
+  [[ ${#missing[@]} -eq 0 ]] || die "missing build tools: ${missing[*]}"
+  command -v dfu-util >/dev/null || \
+    echo "rnbo2daisy: WARN dfu-util not found: gen and build work, flash will not (brew install dfu-util)"
+  [[ "$LIBS" != *" "* ]] || die "make cannot build from a path with spaces: $LIBS (set DAISY_LIBS)"
+
+  fetch "$LIBDAISY_URL" "refs/tags/$LIBDAISY_TAG" "$LIBDAISY_PIN" "$LIBS/3rdparty/libDaisy"
+  fetch "$TLSF_URL" "$TLSF_PIN" "$TLSF_PIN" "$LIBS/3rdparty/tlsf"
+  cp "$TOOLS/../template/Makefile" "$LIBS/Makefile"
+  if [[ ! -f "$LIBS/.built" ]]; then
+    echo "rnbo2daisy: building libDaisy (once per version, about a minute)"
+    make -C "$LIBS/3rdparty/libDaisy" -j8
+    echo "$LIBDAISY_PIN" > "$LIBS/.built"
+  fi
+
+  mkdir -p "$DIR/export"
+  if [[ -d "$DIR/3rdparty" && ! -L "$DIR/3rdparty" ]]; then
+    echo "rnbo2daisy: $DIR has its own 3rdparty/ (existing clone). Leaving it as is."
+  else
+    ln -sfn "$LIBS/3rdparty" "$DIR/3rdparty"
+  fi
+  [[ -f "$DIR/Makefile" ]] || cp "$LIBS/Makefile" "$DIR/Makefile"
+  echo "rnbo2daisy: ready. dir=$DIR  libDaisy=$LIBDAISY_TAG"
+  echo "next: export from Max (Minimal Export, vector size 64) into $DIR/export"
+  echo "      or copy an existing export: rnbo2daisy sync <folder>"
+  echo "then: rnbo2daisy automap && rnbo2daisy gen && rnbo2daisy flash"
+}
+
+cmd_sync() {
+  need_dir
+  local src="${1:-}"
+  [[ -n "$src" && -d "$src" ]] || die "usage: rnbo2daisy sync <export folder>"
+  src="$(cd "$src" && pwd)"
+  mkdir -p "$DIR/export"
+  local dst; dst="$(cd "$DIR/export" && pwd -P)"; src="$(cd "$src" && pwd -P)"
+  case "$src/" in "$dst"/*) [[ "$src" == "$dst" ]] || die "$src is inside $dst; rsync --delete would erase it" ;; esac
+  case "$dst/" in "$src"/*) [[ "$src" == "$dst" ]] || die "$dst is inside $src; choose the export folder itself" ;; esac
+  [[ "$src" != "$dst" ]] || { echo "rnbo2daisy: source is the export folder, nothing to copy"; python3 "$TOOLS/gen.py" "$DIR" --export-info; return; }
+  [[ -f "$src/description.json" && -d "$src/common" ]] || die "$src is not a Minimal Export (needs description.json and common/)"
+  rsync -a --delete --exclude README.md --exclude .DS_Store "$src"/ "$DIR/export"/
+  python3 "$TOOLS/gen.py" "$DIR" --export-info
+}
+
+cmd_automap() { need_dir; python3 "$TOOLS/automap.py" "$DIR" "$@"; }
+
+cmd_gen() { need_dir; python3 "$TOOLS/gen.py" "$DIR" "$@"; }
+
+cmd_info() { need_dir; python3 "$TOOLS/gen.py" "$DIR" --export-info; }
+
+cmd_test() {
+  [[ -f "$DIR/export/description.json" ]] && export DAISY_TEST_EXPORT="$DIR/export"
+  export DAISY_TEST_SHARED="$LIBS"
+  python3 "$TESTS/test.py" "$@"
+}
+
+cmd_build() {
+  need_dir
+  [[ -f "$DIR/RNBO.cpp" ]] || die "no RNBO.cpp. Run: rnbo2daisy gen"
+  check_libs
+  make -C "$DIR" -j8
+  echo "rnbo2daisy: built $DIR/build/RNBO.bin"
+}
+
+cmd_flash() {
+  command -v dfu-util >/dev/null || die "dfu-util not found. Install it (brew install dfu-util) or use: rnbo2daisy build"
+  cmd_build
+  echo "rnbo2daisy: put the Seed in DFU mode: press and release RESET, then press and release BOOT"
+  local n=0
+  until dfu-util -l 2>/dev/null | grep -q "0483:df11"; do
+    n=$((n + 1)); [[ $n -le 60 ]] || die "no DFU device after 60 s"
+    sleep 1
+  done
+  make -C "$DIR" program-dfu
+}
+
+case "${1:-help}" in
+  setup) shift; cmd_setup "$@" ;;
+  sync)  shift; cmd_sync "$@" ;;
+  info)  shift; cmd_info "$@" ;;
+  automap) shift; cmd_automap "$@" ;;
+  gen)   shift; cmd_gen "$@" ;;
+  build) shift; cmd_build "$@" ;;
+  flash) shift; cmd_flash "$@" ;;
+  test)  shift; cmd_test "$@" ;;
+  version|--version) echo "rnbo2daisy $VERSION" ;;
+  help|-h|--help) sed -n '2,11p' "$SELF" | sed 's/^# \{0,1\}//' ;;
+  *) echo "rnbo2daisy: unknown command '$1'. Run: rnbo2daisy help" >&2; exit 1 ;;
+esac

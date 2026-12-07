@@ -1,0 +1,16 @@
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Generated or local
+*.bak
+build/
+
+# Agent scratch, never part of the tool
+CLAUDE.md
+.claude/
+.answer-me-with-html/
+.mcp.json
+AGENTS.md
